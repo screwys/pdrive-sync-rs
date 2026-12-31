@@ -46,7 +46,8 @@ type TrashTarget = ParentLocation & {
 };
 type DownloadFile = { path: string; parent: string; sha1: string; size: number; revisionUid?: string };
 type Request =
-    | { method: 'info' | 'list'; path: string }
+    | { method: 'info'; path: string }
+    | { method: 'list_many'; folders: string[] }
     | ({ method: 'create_folder'; parent: string; name: string } & ParentLocation)
     | { method: 'child'; parent: string; name: string }
     | { method: 'events'; scope: string; cursor?: string | null }
@@ -249,19 +250,38 @@ async function refreshEvents(sdk: ProtonDriveClient, scope: string) {
     }
 }
 
-async function intendedParent(sdk: ProtonDriveClient, parentUid: string, location: ParentLocation) {
-    let node = await resolve(sdk, location.root);
-    for (const name of location.parentComponents) {
-        if (!node) return null;
-        node = await byName(sdk, node, name);
+// Walks up through cached nodes. Going down by name would list every folder on the path.
+async function intendedParent(
+    sdk: ProtonDriveClient, parent: NodeEntity, components: string[], root: NodeEntity | null,
+) {
+    let node: NodeEntity | null = await byUid(sdk, parent.uid);
+    const current = node;
+    for (const name of components.toReversed()) {
+        if (!node || node.trashTime || !node.name.ok || node.name.value !== name || !node.parentUid) return null;
+        node = await byUid(sdk, node.parentUid);
     }
-    return node?.uid === parentUid ? node : null;
+    return node && node.uid === root?.uid ? current : null;
+}
+
+async function mapConcurrent<T, R>(items: T[], work: (item: T) => Promise<R>) {
+    const results = new Array<R>(items.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const index = next++;
+            results[index] = await work(items[index]);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, items.length) }, worker));
+    return results;
 }
 
 async function upload(sdk: ProtonDriveClient, request: Extract<Request, { method: 'upload' }>) {
     const savedParent = await requiredNode(sdk, request.parent);
     await refreshEvents(sdk, savedParent.treeEventScopeId);
-    const parent = await intendedParent(sdk, savedParent.uid, request);
+    const parent = await intendedParent(
+        sdk, savedParent, request.parentComponents, await resolve(sdk, request.root),
+    );
     if (!parent) throw new Error('Remote folder changed during sync');
     const existing = new Map<string, NodeEntity>();
     for await (const node of children(sdk, parent)) {
@@ -367,24 +387,11 @@ async function download(sdk: ProtonDriveClient, request: DownloadFile) {
 }
 
 async function downloadMany(sdk: ProtonDriveClient, files: DownloadFile[]) {
-    const errors: (string | null)[] = files.map(() => null);
-    let next = 0;
-    const worker = async () => {
-        while (next < files.length) {
-            const index = next++;
-            try {
-                await download(sdk, files[index]);
-            } catch (error) {
-                errors[index] = errorMessage(error);
-            }
-        }
-    };
-    await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
-    return errors;
+    return mapConcurrent(files, (file) => download(sdk, file).catch(errorMessage));
 }
 
 async function dispatch(request: Request) {
-    const known = ['info', 'list', 'child', 'create_folder', 'events', 'upload', 'download', 'download_many', 'trash', 'reset_cache'];
+    const known = ['info', 'list_many', 'child', 'create_folder', 'events', 'upload', 'download', 'download_many', 'trash', 'reset_cache'];
     if (!known.includes(request.method)) throw new Error('Unknown SDK method');
     const { sdk, clearCache } = await getClient();
     switch (request.method) {
@@ -396,7 +403,8 @@ async function dispatch(request: Request) {
             const node = await resolve(sdk, request.path);
             return node ? normalize(node) : null;
         }
-        case 'list': return Array.fromAsync(children(sdk, await requiredNode(sdk, request.path)), normalize);
+        case 'list_many': return mapConcurrent(request.folders, async (folder) =>
+            Array.fromAsync(children(sdk, await requiredNode(sdk, folder)), normalize));
         case 'child': {
             const node = await byName(sdk, await requiredNode(sdk, request.parent), request.name);
             return node ? normalize(node) : null;
@@ -404,7 +412,9 @@ async function dispatch(request: Request) {
         case 'create_folder': {
             const savedParent = await requiredNode(sdk, request.parent);
             await refreshEvents(sdk, savedParent.treeEventScopeId);
-            const parent = await intendedParent(sdk, savedParent.uid, request);
+            const parent = await intendedParent(
+                sdk, savedParent, request.parentComponents, await resolve(sdk, request.root),
+            );
             if (!parent) throw new Error('Remote folder changed during sync');
             try {
                 return normalize(await sdk.createFolder(parent, request.name));
@@ -447,6 +457,7 @@ async function dispatch(request: Request) {
             const targets: string[] = [];
             const refreshed = new Set<string>();
             const parents = new Map<string, NodeEntity | null>();
+            const roots = new Map<string, NodeEntity | null>();
             for (const target of request.targets) {
                 const key = JSON.stringify([target.root, target.parentComponents, target.parentUid]);
                 if (!parents.has(key)) {
@@ -455,7 +466,10 @@ async function dispatch(request: Request) {
                         await refreshEvents(sdk, savedParent.treeEventScopeId);
                         refreshed.add(savedParent.treeEventScopeId);
                     }
-                    parents.set(key, savedParent ? await intendedParent(sdk, target.parentUid, target) : null);
+                    if (!roots.has(target.root)) roots.set(target.root, await resolve(sdk, target.root));
+                    parents.set(key, savedParent && await intendedParent(
+                        sdk, savedParent, target.parentComponents, roots.get(target.root) ?? null,
+                    ));
                 }
                 const parent = parents.get(key);
                 if (!parent) {

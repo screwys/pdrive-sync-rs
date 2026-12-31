@@ -31,6 +31,7 @@ use std::time::UNIX_EPOCH;
 
 const UPLOAD_BATCH_SIZE: usize = 32;
 const DOWNLOAD_BATCH_SIZE: usize = 64;
+const LIST_BATCH_SIZE: usize = 64;
 const TRASH_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -204,20 +205,29 @@ pub fn sync_push(
     let mut seen = HashSet::with_capacity(files.len());
     let mut uploads = Vec::new();
 
-    let mut rebuilt_digests = 0;
+    let mut hashed_files = 0;
     let mut migration = CheckpointBatch::new(connection);
     for local in files {
         seen.insert(local.relative.clone());
         let previous = states
             .get(&local.relative)
             .filter(|previous| previous.size == local.size && previous.mtime_ns == local.mtime_ns);
-        let rebuilt = if previous.is_some_and(|previous| previous.sha1.is_empty()) {
+        let same_size = remote_tree
+            .files
+            .get(&local.relative)
+            .filter(|remote| remote.claimed_size == local.size);
+        // Without a checkpoint, the digest from the remote listing can still show the file is current.
+        let needs_digest = match previous {
+            Some(previous) => previous.sha1.is_empty(),
+            None => same_size.is_some(),
+        };
+        let rebuilt = if needs_digest {
             let digest = sha1_file(&local.absolute)?;
             ensure_local_version(mirror, &local.relative, Some(&local))?;
-            rebuilt_digests += 1;
-            if rebuilt_digests % 1000 == 0 {
+            hashed_files += 1;
+            if hashed_files % 1000 == 0 {
                 eprintln!(
-                    "[pdrive-sync] {}: rebuilt {rebuilt_digests} checkpoint digests",
+                    "[pdrive-sync] {}: compared {hashed_files} files with the remote listing",
                     mirror.name
                 );
             }
@@ -228,15 +238,9 @@ pub fn sync_push(
         let digest = rebuilt
             .as_deref()
             .or_else(|| previous.map(|previous| previous.sha1.as_str()));
-        if previous.is_some()
-            && remote_tree
-                .files
-                .get(&local.relative)
-                .is_some_and(|remote| {
-                    remote.claimed_size == local.size
-                        && digest.is_some_and(|digest| remote.sha1.eq_ignore_ascii_case(digest))
-                })
-        {
+        if same_size.is_some_and(|remote| {
+            digest.is_some_and(|digest| remote.sha1.eq_ignore_ascii_case(digest))
+        }) {
             if let Some(digest) = &rebuilt {
                 migration.push(
                     &mirror.name,
@@ -246,7 +250,11 @@ pub fn sync_push(
                     digest,
                 )?;
             }
-            summary.unchanged += 1;
+            if previous.is_some() {
+                summary.unchanged += 1;
+            } else {
+                summary.matched_remote += 1;
+            }
             continue;
         }
         uploads.push(PendingUpload {
@@ -1267,15 +1275,7 @@ fn inventory_remote(
                 cursor: scan.cursor,
                 nodes: HashMap::new(),
             };
-            let mut next_progress = 1000;
-            load_remote_nodes(
-                drive,
-                &root,
-                "",
-                &excludes,
-                &mut snapshot.nodes,
-                &mut next_progress,
-            )?;
+            load_remote_nodes(drive, &root, "", &excludes, &mut snapshot.nodes)?;
             let changes = drive.events(&snapshot.scope_id, Some(&snapshot.cursor))?;
             if changes.refresh || changes.removed {
                 clear_remote_scan(connection, &sync.name)?;
@@ -1335,28 +1335,38 @@ fn load_remote_nodes(
     relative: &str,
     excludes: &GlobSet,
     nodes: &mut HashMap<String, RemoteNode>,
-    next_progress: &mut usize,
 ) -> Result<()> {
     nodes.insert(root.uid.clone(), root.clone());
-    for mut node in drive.list(&root.uid)? {
-        let path = join_relative(relative, remote_name(&node)?);
-        if excludes.is_match(&path)
-            || (node.kind == "folder" && excludes.is_match(format!("{path}/")))
-        {
-            continue;
+    let mut next_progress = (nodes.len() / 1000 + 1) * 1000;
+    let mut folders = vec![(root.uid.clone(), relative.to_owned())];
+    while !folders.is_empty() {
+        let batch = folders.split_off(folders.len().saturating_sub(LIST_BATCH_SIZE));
+        let uids = batch
+            .iter()
+            .map(|(uid, _)| uid.as_str())
+            .collect::<Vec<_>>();
+        let listings = drive.list_many(&uids)?;
+        for ((parent_uid, parent_path), children) in batch.iter().zip(listings) {
+            for mut node in children {
+                let path = join_relative(parent_path, remote_name(&node)?);
+                let is_folder = node.kind == "folder";
+                if excludes.is_match(&path) || (is_folder && excludes.is_match(format!("{path}/")))
+                {
+                    continue;
+                }
+                node.parent_uid = Some(parent_uid.clone());
+                if is_folder {
+                    folders.push((node.uid.clone(), path));
+                }
+                nodes.insert(node.uid.clone(), node);
+            }
         }
-        node.parent_uid = Some(root.uid.clone());
-        if node.kind == "folder" {
-            load_remote_nodes(drive, &node, &path, excludes, nodes, next_progress)?;
-        } else {
-            nodes.insert(node.uid.clone(), node);
-        }
-        if nodes.len() >= *next_progress {
+        if nodes.len() >= next_progress {
             eprintln!(
                 "[pdrive-sync] remote inventory: {} nodes listed",
                 nodes.len()
             );
-            *next_progress = (nodes.len() / 1000 + 1) * 1000;
+            next_progress = (nodes.len() / 1000 + 1) * 1000;
         }
     }
     Ok(())
@@ -1469,15 +1479,7 @@ fn apply_remote_events(
             for uid in new_folders.into_iter().rev() {
                 if let Some(relative) = remote_relative(&uid, snapshot)? {
                     let folder = snapshot.nodes[&uid].clone();
-                    let mut next_progress = (snapshot.nodes.len() / 1000 + 1) * 1000;
-                    load_remote_nodes(
-                        drive,
-                        &folder,
-                        &relative,
-                        excludes,
-                        &mut snapshot.nodes,
-                        &mut next_progress,
-                    )?;
+                    load_remote_nodes(drive, &folder, &relative, excludes, &mut snapshot.nodes)?;
                     break;
                 }
             }
@@ -1722,6 +1724,26 @@ mod tests {
             }
         }
 
+        fn children(&self, uid: &str) -> Vec<RemoteNode> {
+            let remote_path = uid.strip_prefix("uid:").unwrap_or(uid);
+            let prefix = format!("{}/", remote_path.trim_end_matches('/'));
+            let mut nodes = Vec::new();
+            for directory in &self.directories {
+                if directory != remote_path
+                    && directory.starts_with(&prefix)
+                    && !directory[prefix.len()..].contains('/')
+                {
+                    nodes.push(Self::folder_node(directory));
+                }
+            }
+            for (path, file) in &self.files {
+                if path.starts_with(&prefix) && !path[prefix.len()..].contains('/') {
+                    nodes.push(Self::file_node(path, file));
+                }
+            }
+            nodes
+        }
+
         fn insert_file(&mut self, path: String, content: &[u8]) {
             let mut hasher = Sha1::new();
             hasher.update(content);
@@ -1747,24 +1769,8 @@ mod tests {
             self.info(&format!("{parent}/{name}"))
         }
 
-        fn list(&mut self, remote_path: &str) -> Result<Vec<RemoteNode>> {
-            let remote_path = remote_path.strip_prefix("uid:").unwrap_or(remote_path);
-            let prefix = format!("{}/", remote_path.trim_end_matches('/'));
-            let mut nodes = Vec::new();
-            for directory in self.directories.clone() {
-                if directory != remote_path
-                    && directory.starts_with(&prefix)
-                    && !directory[prefix.len()..].contains('/')
-                {
-                    nodes.push(Self::folder_node(&directory));
-                }
-            }
-            for (path, file) in &self.files {
-                if path.starts_with(&prefix) && !path[prefix.len()..].contains('/') {
-                    nodes.push(Self::file_node(path, file));
-                }
-            }
-            Ok(nodes)
+        fn list_many(&mut self, folder_uids: &[&str]) -> Result<Vec<Vec<RemoteNode>>> {
+            Ok(folder_uids.iter().map(|uid| self.children(uid)).collect())
         }
 
         fn info(&mut self, remote_path: &str) -> Result<Option<RemoteNode>> {

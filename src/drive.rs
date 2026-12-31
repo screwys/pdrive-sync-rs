@@ -134,7 +134,8 @@ pub struct RemoteEvents {
 pub trait DriveClient {
     fn reset_cache(&mut self) -> Result<()>;
     fn child(&mut self, parent_uid: &str, name: &str) -> Result<Option<RemoteNode>>;
-    fn list(&mut self, remote_path: &str) -> Result<Vec<RemoteNode>>;
+    /// Returns the children of each folder, in the order the folders were given.
+    fn list_many(&mut self, folder_uids: &[&str]) -> Result<Vec<Vec<RemoteNode>>>;
     fn info(&mut self, remote_path: &str) -> Result<Option<RemoteNode>>;
     fn events(&mut self, scope: &str, cursor: Option<&str>) -> Result<RemoteEvents>;
     fn create_folder(&mut self, parent: &RemoteParent, name: &str) -> Result<RemoteNode>;
@@ -191,8 +192,13 @@ impl DriveClient for SdkDrive {
         self.request(json!({"method":"child", "parent":parent_uid, "name":name}))
     }
 
-    fn list(&mut self, remote_path: &str) -> Result<Vec<RemoteNode>> {
-        self.request(json!({"method":"list", "path":remote_path}))
+    fn list_many(&mut self, folder_uids: &[&str]) -> Result<Vec<Vec<RemoteNode>>> {
+        let listings: Vec<Vec<RemoteNode>> =
+            self.request(json!({"method":"list_many", "folders":folder_uids}))?;
+        if listings.len() != folder_uids.len() {
+            bail!("SDK helper did not list every folder");
+        }
+        Ok(listings)
     }
 
     fn info(&mut self, remote_path: &str) -> Result<Option<RemoteNode>> {
