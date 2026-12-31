@@ -144,6 +144,17 @@ pub trait DriveClient {
         remote_parent: &RemoteParent,
     ) -> Result<UploadBatchResult>;
     fn download(&mut self, remote: &RemoteFile, local_parent: &Path) -> Result<()>;
+    /// Returns one entry per download, in order, holding the error of each failed one.
+    fn download_many(&mut self, downloads: &[(&RemoteFile, &Path)]) -> Result<Vec<Option<String>>> {
+        Ok(downloads
+            .iter()
+            .map(|(remote, parent)| {
+                self.download(remote, parent)
+                    .err()
+                    .map(|error| format!("{error:#}"))
+            })
+            .collect())
+    }
     fn trash_many(&mut self, targets: &[TrashTarget]) -> Result<TrashBatchResult>;
 }
 
@@ -214,6 +225,22 @@ impl DriveClient for SdkDrive {
             json!({"method": "download", "path": remote.uid, "revisionUid": remote.revision_uid,
             "parent": local_parent, "sha1": remote.sha1, "size": remote.claimed_size}),
         )
+    }
+
+    fn download_many(&mut self, downloads: &[(&RemoteFile, &Path)]) -> Result<Vec<Option<String>>> {
+        let files = downloads
+            .iter()
+            .map(|(remote, parent)| {
+                json!({"path": remote.uid, "revisionUid": remote.revision_uid,
+                "parent": parent, "sha1": remote.sha1, "size": remote.claimed_size})
+            })
+            .collect::<Vec<_>>();
+        let errors: Vec<Option<String>> =
+            self.request(json!({"method": "download_many", "files": files}))?;
+        if errors.len() != downloads.len() {
+            bail!("SDK helper did not report every download");
+        }
+        Ok(errors)
     }
 
     fn trash_many(&mut self, targets: &[TrashTarget]) -> Result<TrashBatchResult> {

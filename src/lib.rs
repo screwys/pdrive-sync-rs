@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const UPLOAD_BATCH_SIZE: usize = 32;
+const DOWNLOAD_BATCH_SIZE: usize = 64;
 const TRASH_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -361,6 +362,7 @@ pub fn sync_pull(
         .collect::<Vec<_>>();
     remote_paths.sort();
     let mut checkpoints = CheckpointBatch::new(connection);
+    let mut downloads = Vec::new();
 
     for path in &remote_paths {
         let remote = tree.files.get(path).expect("remote path came from map");
@@ -384,11 +386,19 @@ pub fn sync_pull(
             }
         }
 
-        let local = download_remote_file(sync, drive, path, remote, None, false)?;
-        checkpoints.push(&sync.name, path, local.size, local.mtime_ns, &remote.sha1)?;
-        summary.downloaded += 1;
+        downloads.push((path.as_str(), remote));
     }
     checkpoints.flush()?;
+    let total = downloads.len();
+    for batch in downloads.chunks(DOWNLOAD_BATCH_SIZE) {
+        download_batch(sync, connection, drive, batch, &mut summary)?;
+        if total > DOWNLOAD_BATCH_SIZE {
+            eprintln!(
+                "[pdrive-sync] {}: downloaded {} of {total} files",
+                sync.name, summary.downloaded
+            );
+        }
+    }
 
     let remote_set = remote_paths.into_iter().collect::<HashSet<_>>();
     let mut local_only = local_files
@@ -670,6 +680,89 @@ fn resolve_two_way_conflict(
             }
         },
     }
+}
+
+fn download_batch(
+    sync: &SyncConfig,
+    connection: &Connection,
+    drive: &mut dyn DriveClient,
+    batch: &[(&str, &RemoteFile)],
+    summary: &mut SyncSummary,
+) -> Result<()> {
+    let mut staged = Vec::with_capacity(batch.len());
+    for (relative, remote) in batch {
+        staged.push((*relative, *remote, download_staging(sync, relative)?));
+    }
+    let requests = staged
+        .iter()
+        .map(|(_, remote, staging)| (*remote, staging.path()))
+        .collect::<Vec<_>>();
+    let errors = drive.download_many(&requests)?;
+    let mut checkpoints = CheckpointBatch::new(connection);
+    let mut failures = 0;
+    for ((relative, remote, staging), error) in staged.iter().zip(errors) {
+        let installed = match error {
+            Some(error) => Err(anyhow::anyhow!(error)),
+            None => install_download(sync, relative, remote, staging.path()),
+        };
+        match installed {
+            Ok(local) => {
+                checkpoints.push(
+                    &sync.name,
+                    relative,
+                    local.size,
+                    local.mtime_ns,
+                    &remote.sha1,
+                )?;
+                summary.downloaded += 1;
+            }
+            Err(error) => {
+                eprintln!("[pdrive-sync] download failed for {relative}: {error:#}");
+                failures += 1;
+            }
+        }
+    }
+    checkpoints.flush()?;
+    if failures > 0 {
+        bail!("{failures} files could not be downloaded; retry the sync");
+    }
+    Ok(())
+}
+
+fn download_staging(sync: &SyncConfig, relative: &str) -> Result<tempfile::TempDir> {
+    let target = sync.local.join(relative);
+    let parent = target
+        .parent()
+        .context("local download target has no parent")?;
+    fs::create_dir_all(parent)?;
+    Ok(tempfile::Builder::new()
+        .prefix(".pdrive-sync-download-")
+        .tempdir_in(parent)?)
+}
+
+fn install_download(
+    sync: &SyncConfig,
+    relative: &str,
+    remote: &RemoteFile,
+    staging: &Path,
+) -> Result<LocalFile> {
+    let target = sync.local.join(relative);
+    let name = target
+        .file_name()
+        .context("local download target has no name")?;
+    let staged = staging.join(name);
+    let metadata = fs::metadata(&staged)
+        .with_context(|| format!("download did not create {}", staged.display()))?;
+    if metadata.len() != remote.claimed_size {
+        bail!(
+            "downloaded size mismatch for {relative}: expected {}, got {}",
+            remote.claimed_size,
+            metadata.len()
+        );
+    }
+    fs::rename(&staged, &target)
+        .with_context(|| format!("failed to install downloaded file {relative}"))?;
+    local_file(&sync.local, target)
 }
 
 fn download_remote_file(

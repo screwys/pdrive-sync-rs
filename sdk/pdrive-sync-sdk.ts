@@ -44,13 +44,15 @@ type TrashTarget = ParentLocation & {
     name: string;
     revisionUid?: string | null;
 };
+type DownloadFile = { path: string; parent: string; sha1: string; size: number; revisionUid?: string };
 type Request =
     | { method: 'info' | 'list'; path: string }
     | ({ method: 'create_folder'; parent: string; name: string } & ParentLocation)
     | { method: 'child'; parent: string; name: string }
     | { method: 'events'; scope: string; cursor?: string | null }
     | ({ method: 'upload'; parent: string; files: UploadFile[] } & ParentLocation)
-    | { method: 'download'; path: string; parent: string; sha1: string; size: number; revisionUid?: string }
+    | ({ method: 'download' } & DownloadFile)
+    | { method: 'download_many'; files: DownloadFile[] }
     | { method: 'trash'; targets: TrashTarget[] }
     | { method: 'exit' | 'reset_cache' };
 
@@ -329,7 +331,7 @@ async function upload(sdk: ProtonDriveClient, request: Extract<Request, { method
     return report;
 }
 
-async function download(sdk: ProtonDriveClient, request: Extract<Request, { method: 'download' }>) {
+async function download(sdk: ProtonDriveClient, request: DownloadFile) {
     const node = await requiredNode(sdk, request.path);
     if (!node.name.ok) throw new Error('Cannot read a remote filename');
     const name = node.name.value;
@@ -364,8 +366,25 @@ async function download(sdk: ProtonDriveClient, request: Extract<Request, { meth
     return null;
 }
 
+async function downloadMany(sdk: ProtonDriveClient, files: DownloadFile[]) {
+    const errors: (string | null)[] = files.map(() => null);
+    let next = 0;
+    const worker = async () => {
+        while (next < files.length) {
+            const index = next++;
+            try {
+                await download(sdk, files[index]);
+            } catch (error) {
+                errors[index] = errorMessage(error);
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, files.length) }, worker));
+    return errors;
+}
+
 async function dispatch(request: Request) {
-    const known = ['info', 'list', 'child', 'create_folder', 'events', 'upload', 'download', 'trash', 'reset_cache'];
+    const known = ['info', 'list', 'child', 'create_folder', 'events', 'upload', 'download', 'download_many', 'trash', 'reset_cache'];
     if (!known.includes(request.method)) throw new Error('Unknown SDK method');
     const { sdk, clearCache } = await getClient();
     switch (request.method) {
@@ -422,6 +441,7 @@ async function dispatch(request: Request) {
         }
         case 'upload': return upload(sdk, request);
         case 'download': return download(sdk, request);
+        case 'download_many': return downloadMany(sdk, request.files);
         case 'trash': {
             const result = { succeededUids: [] as string[], failedUids: [] as string[] };
             const targets: string[] = [];
